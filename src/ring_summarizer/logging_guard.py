@@ -15,22 +15,29 @@ SENSITIVE_KEYS: frozenset[str] = frozenset(
         "android_config",
         "refresh_token",
         "access_token",
+        "id_token",
         "hardware_id",
         "authorization",
+        "client_secret",
+        "google_client_secret",
+        "session_secret",
     }
 )
 
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r'("(?:ring_description|own_description|body|refresh_token|access_token)"\s*:\s*)"[^"]*"',
+            r'("(?:ring_description|own_description|body|refresh_token|access_token|'
+            r'id_token|client_secret|google_client_secret|session_secret)"\s*:\s*)"[^"]*"',
             re.I,
         ),
         r'\1"[REDACTED]"',
     ),
     (
         re.compile(
-            r"((?:ring_description|own_description|refresh_token|access_token)=)('[^']*'|\"[^\"]*\"|\S+)",
+            r"((?:ring_description|own_description|refresh_token|access_token|"
+            r"id_token|client_secret|google_client_secret|session_secret)=)"
+            r"('[^']*'|\"[^\"]*\"|\S+)",
             re.I,
         ),
         r"\1[REDACTED]",

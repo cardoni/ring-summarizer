@@ -10,11 +10,30 @@ import secrets
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
+from ring_summarizer.auth import (
+    OAUTH_STATE_COOKIE_NAME,
+    OAUTH_STATE_TTL_SECONDS,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    GoogleOAuthClient,
+    GoogleOAuthError,
+    HttpxGoogleOAuthClient,
+    build_google_authorize_url,
+    build_google_redirect_uri,
+    is_secure_request,
+    new_oauth_state,
+    render_forbidden_html,
+    render_login_html,
+    sanitize_next_path,
+    sign_payload,
+    verify_payload,
+)
 from ring_summarizer.cli import build_ring_adapter, build_vision_describer
 from ring_summarizer.config import Settings
 from ring_summarizer.demo_seed import seed_synthetic_household_day
@@ -31,6 +50,8 @@ def _render_dashboard_html(
     report: DailyActivityReport,
     available_dates: list[str],
     health: dict[str, Any],
+    *,
+    signed_in_email: str | None = None,
 ) -> str:
     escaped_md = html.escape(report.markdown)
     date_links = " ".join(
@@ -109,6 +130,14 @@ def _render_dashboard_html(
     spike_status = html.escape(str(health.get("spike_gate_status")))
     ring_total = report.totals_by_source.get("ring-native", 0)
     vision_total = report.totals_by_source.get("own-vision", 0)
+
+    auth_controls = (
+        f'<span class="meta">{html.escape(signed_in_email)}</span>'
+        '<form method="post" action="/logout" style="margin:0;">'
+        '<button type="submit" class="pill" style="cursor:pointer;">Sign out</button></form>'
+        if signed_in_email
+        else ""
+    )
 
     return f"""<!doctype html>
 <html lang="en">
@@ -200,7 +229,10 @@ def _render_dashboard_html(
           (Spike gate: <code>{spike_status}</code>)
         </div>
       </div>
-      <div><a class="pill" href="/reports/{html.escape(report.date_str)}.md">Raw Markdown</a></div>
+      <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+        <a class="pill" href="/reports/{html.escape(report.date_str)}.md">Raw Markdown</a>
+        {auth_controls}
+      </div>
     </header>
     {reauth_banner}
     <nav class="pills">{date_links}</nav>
@@ -242,9 +274,19 @@ def _render_dashboard_html(
 asynccontextmanager_lifespan = contextlib.asynccontextmanager
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+class _LoginRedirectException(Exception):
+    def __init__(self, next_path: str) -> None:
+        self.next_path = sanitize_next_path(next_path)
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    google_oauth_client: GoogleOAuthClient | None = None,
+) -> FastAPI:
     cfg = settings or Settings.from_env()
     cfg.ensure_dirs()
+    oauth_client: GoogleOAuthClient = google_oauth_client or HttpxGoogleOAuthClient()
 
     if cfg.token_encryption_key and cfg.initial_refresh_token:
         token_store = EncryptedTokenStore(cfg.token_path, cfg.token_encryption_key)
@@ -274,15 +316,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     async def _background_maintenance_loop() -> None:
+        app_logger = configure_redacted_logging()
         if isinstance(adapter, LivePythonRingAdapter):
-            with contextlib.suppress(Exception):
-                await adapter.start_push_listener(coordinator.handle_push_payload)
+            try:
+                started = await adapter.start_push_listener(coordinator.handle_push_payload)
+                app_logger.info("Live Ring FCM push listener initialized (started=%s).", started)
+            except Exception as exc:  # noqa: BLE001
+                app_logger.warning(
+                    "Failed to start Ring FCM push listener (%s: %s); continuing with polling.",
+                    type(exc).__name__,
+                    str(exc),
+                )
 
         last_generated_for: str | None = None
         while True:
             try:
-                coordinator.poll_history_once()
-                coordinator.run_vision_fallback_once()
+                polled = await coordinator.async_poll_history_once()
+                if polled:
+                    app_logger.info("History poll ingested %d new Ring events.", polled)
+                await coordinator.async_run_vision_fallback_once()
 
                 now_local = datetime.now(tz=ZoneInfo(cfg.timezone_name))
                 yesterday_str = (now_local - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -309,9 +361,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         now=datetime.now(tz=UTC),
                     )
                     last_generated_for = yesterday_str
-            except Exception:  # noqa: BLE001
-                configure_redacted_logging().warning(
-                    "Background maintenance cycle failed; retrying after poll interval."
+            except Exception as exc:  # noqa: BLE001
+                if type(exc).__name__ == "AuthenticationError":
+                    coordinator.resilience.record_auth_failure(401)
+                app_logger.warning(
+                    "Background maintenance cycle failed (%s: %s); retrying after poll interval.",
+                    type(exc).__name__,
+                    str(exc),
                 )
             await asyncio.sleep(cfg.history_poll_interval_seconds)
 
@@ -324,6 +380,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+            if isinstance(adapter, LivePythonRingAdapter):
+                await adapter.async_close()
 
     app = FastAPI(
         title="ring-summarizer",
@@ -335,31 +393,221 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.store = store
     app.state.coordinator = coordinator
 
-    def verify_household_auth(
+    @app.exception_handler(_LoginRedirectException)
+    async def _handle_login_redirect(
+        _request: Request, exc: _LoginRedirectException
+    ) -> RedirectResponse:
+        qs = urlencode({"next": exc.next_path}) if exc.next_path != "/" else ""
+        location = f"/login?{qs}" if qs else "/login"
+        return RedirectResponse(url=location, status_code=status.HTTP_302_FOUND)
+
+    def _get_signed_in_session_email(request: Request) -> str | None:
+        if not cfg.google_oauth_enabled:
+            return None
+        raw_cookie = request.cookies.get(SESSION_COOKIE_NAME, "")
+        payload = verify_payload(raw_cookie, cfg.session_secret)
+        if not payload:
+            return None
+        email = str(payload.get("email") or "").strip().lower()
+        if email and email in cfg.allowed_emails:
+            return email
+        return None
+
+    def _resolve_auth_identity(
         request: Request,
         token: str | None = Query(default=None),
-    ) -> None:
-        expected = cfg.household_auth_token.strip()
-        if not expected:
-            return
-        auth_header = request.headers.get("Authorization", "")
-        bearer = (
-            auth_header.removeprefix("Bearer ").strip()
-            if auth_header.startswith("Bearer ")
-            else ""
-        )
-        provided = bearer or (token or "")
-        if not provided or not secrets.compare_digest(provided, expected):
+    ) -> tuple[bool, str | None]:
+        expected_token = cfg.household_auth_token.strip()
+        if not cfg.google_oauth_enabled and not expected_token:
+            return True, None
+
+        if expected_token:
+            auth_header = request.headers.get("Authorization", "")
+            bearer = (
+                auth_header.removeprefix("Bearer ").strip()
+                if auth_header.startswith("Bearer ")
+                else ""
+            )
+            provided = bearer or (token or "")
+            if provided and secrets.compare_digest(provided, expected_token):
+                return True, None
+
+        session_email = _get_signed_in_session_email(request)
+        if session_email:
+            return True, session_email
+
+        return False, None
+
+    def verify_api_auth(
+        request: Request,
+        token: str | None = Query(default=None),
+    ) -> str | None:
+        ok, email = _resolve_auth_identity(request, token)
+        if not ok:
+            detail = (
+                "Authentication required."
+                if cfg.google_oauth_enabled
+                else "Valid HOUSEHOLD_AUTH_TOKEN required."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=detail,
+            )
+        return email
+
+    def verify_web_auth(
+        request: Request,
+        token: str | None = Query(default=None),
+    ) -> str | None:
+        ok, email = _resolve_auth_identity(request, token)
+        if not ok:
+            if cfg.google_oauth_enabled:
+                next_path = request.url.path
+                if request.url.query:
+                    next_path = f"{next_path}?{request.url.query}"
+                raise _LoginRedirectException(next_path=next_path)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Valid HOUSEHOLD_AUTH_TOKEN required.",
             )
+        return email
+
+    @app.get("/login", response_class=HTMLResponse)
+    def get_login(
+        request: Request,
+        next: str | None = Query(default=None),  # noqa: A002
+        error: str | None = Query(default=None),
+    ) -> Response:
+        safe_next = sanitize_next_path(next)
+        if not cfg.google_oauth_enabled:
+            return RedirectResponse(url=safe_next, status_code=status.HTTP_302_FOUND)
+        if _get_signed_in_session_email(request):
+            return RedirectResponse(url=safe_next, status_code=status.HTTP_302_FOUND)
+        return HTMLResponse(render_login_html(next_path=safe_next, error_message=error))
+
+    @app.get("/auth/google/login")
+    def auth_google_login(
+        request: Request,
+        next: str | None = Query(default=None),  # noqa: A002
+    ) -> RedirectResponse:
+        if not cfg.google_oauth_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Google Sign-In is not configured.",
+            )
+        state = new_oauth_state()
+        safe_next = sanitize_next_path(next)
+        redirect_uri = build_google_redirect_uri(request, cfg.public_base_url)
+        authorize_url = build_google_authorize_url(
+            client_id=cfg.google_client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+        )
+        signed_state = sign_payload(
+            {"state": state, "next": safe_next},
+            cfg.session_secret,
+            ttl_seconds=OAUTH_STATE_TTL_SECONDS,
+        )
+        response = RedirectResponse(url=authorize_url, status_code=status.HTTP_302_FOUND)
+        response.set_cookie(
+            key=OAUTH_STATE_COOKIE_NAME,
+            value=signed_state,
+            max_age=OAUTH_STATE_TTL_SECONDS,
+            httponly=True,
+            secure=is_secure_request(request, cfg.public_base_url),
+            samesite="lax",
+            path="/",
+        )
+        return response
+
+    @app.get("/auth/google/callback", name="auth_google_callback")
+    async def auth_google_callback(
+        request: Request,
+        code: str | None = Query(default=None),
+        state: str | None = Query(default=None),
+        error: str | None = Query(default=None),
+    ) -> Response:
+        if not cfg.google_oauth_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Google Sign-In is not configured.",
+            )
+        if error:
+            qs = urlencode({"error": f"Google sign-in canceled or failed ({error})."})
+            return RedirectResponse(url=f"/login?{qs}", status_code=status.HTTP_302_FOUND)
+
+        raw_state_cookie = request.cookies.get(OAUTH_STATE_COOKIE_NAME, "")
+        state_payload = verify_payload(raw_state_cookie, cfg.session_secret)
+        expected_state = str(state_payload.get("state") or "") if state_payload else ""
+        if (
+            not code
+            or not state
+            or not expected_state
+            or not secrets.compare_digest(state, expected_state)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or expired OAuth state. Please try signing in again.",
+            )
+
+        safe_next = sanitize_next_path(
+            str(state_payload.get("next") or "/") if state_payload else "/"
+        )
+        redirect_uri = build_google_redirect_uri(request, cfg.public_base_url)
+
+        try:
+            userinfo = await oauth_client.exchange_code_for_userinfo(
+                code=code,
+                redirect_uri=redirect_uri,
+                client_id=cfg.google_client_id,
+                client_secret=cfg.google_client_secret,
+            )
+        except GoogleOAuthError as exc:
+            configure_redacted_logging().warning("Google OAuth exchange failed.")
+            qs = urlencode({"error": str(exc)})
+            resp = RedirectResponse(url=f"/login?{qs}", status_code=status.HTTP_302_FOUND)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/")
+            return resp
+
+        if not userinfo.email_verified or userinfo.email.lower() not in cfg.allowed_emails:
+            denied = HTMLResponse(
+                render_forbidden_html(email=userinfo.email),
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+            denied.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/")
+            denied.delete_cookie(SESSION_COOKIE_NAME, path="/")
+            return denied
+
+        signed_session = sign_payload(
+            {"email": userinfo.email.lower()},
+            cfg.session_secret,
+            ttl_seconds=SESSION_TTL_SECONDS,
+        )
+        response = RedirectResponse(url=safe_next, status_code=status.HTTP_302_FOUND)
+        response.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/")
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=signed_session,
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            secure=is_secure_request(request, cfg.public_base_url),
+            samesite="lax",
+            path="/",
+        )
+        return response
+
+    @app.api_route("/logout", methods=["POST", "GET"])
+    def logout() -> RedirectResponse:
+        response = RedirectResponse(url="/login", status_code=status.HTTP_302_FOUND)
+        response.delete_cookie(SESSION_COOKIE_NAME, path="/")
+        response.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/")
+        return response
 
     @app.get("/api/health")
     def get_health() -> dict[str, Any]:
         return dataclasses.asdict(coordinator.health_snapshot())
 
-    @app.get("/api/reports/{date_str}", dependencies=[Depends(verify_household_auth)])
+    @app.get("/api/reports/{date_str}", dependencies=[Depends(verify_api_auth)])
     def get_report_json(date_str: str) -> dict[str, Any]:
         events = store.list_events_for_local_date(date_str, timezone_name=cfg.timezone_name)
         report = build_daily_report(events, date_str=date_str, timezone_name=cfg.timezone_name)
@@ -368,7 +616,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get(
         "/reports/{date_str}.md",
         response_class=PlainTextResponse,
-        dependencies=[Depends(verify_household_auth)],
+        dependencies=[Depends(verify_api_auth)],
     )
     def get_report_markdown(date_str: str) -> str:
         events = store.list_events_for_local_date(date_str, timezone_name=cfg.timezone_name)
@@ -376,20 +624,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         write_daily_report_file(report, cfg.reports_dir)
         return report.markdown
 
-    @app.get(
-        "/reports/{date_str}",
-        response_class=HTMLResponse,
-        dependencies=[Depends(verify_household_auth)],
-    )
-    def get_report_html(date_str: str) -> str:
+    @app.get("/reports/{date_str}", response_class=HTMLResponse)
+    def get_report_html(
+        date_str: str,
+        signed_in_email: str | None = Depends(verify_web_auth),  # noqa: B008
+    ) -> str:
         events = store.list_events_for_local_date(date_str, timezone_name=cfg.timezone_name)
         report = build_daily_report(events, date_str=date_str, timezone_name=cfg.timezone_name)
         dates = store.list_available_dates(timezone_name=cfg.timezone_name) or [date_str]
         health = dataclasses.asdict(coordinator.health_snapshot())
-        return _render_dashboard_html(report, dates, health)
+        return _render_dashboard_html(
+            report,
+            dates,
+            health,
+            signed_in_email=signed_in_email,
+        )
 
-    @app.get("/", response_class=HTMLResponse, dependencies=[Depends(verify_household_auth)])
-    def get_index() -> str:
+    @app.get("/", response_class=HTMLResponse)
+    def get_index(
+        signed_in_email: str | None = Depends(verify_web_auth),  # noqa: B008
+    ) -> str:
         dates = store.list_available_dates(timezone_name=cfg.timezone_name)
         latest = (
             dates[0]
@@ -401,6 +655,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         events = store.list_events_for_local_date(latest, timezone_name=cfg.timezone_name)
         report = build_daily_report(events, date_str=latest, timezone_name=cfg.timezone_name)
         health = dataclasses.asdict(coordinator.health_snapshot())
-        return _render_dashboard_html(report, dates or [latest], health)
+        return _render_dashboard_html(
+            report,
+            dates or [latest],
+            health,
+            signed_in_email=signed_in_email,
+        )
 
     return app

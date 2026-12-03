@@ -45,9 +45,12 @@ def _normalize_kind(raw_kind: str | None) -> EventKind:
     if not raw_kind:
         return "motion"
     lowered = raw_kind.strip().lower()
-    if lowered in {"ding", "button_press"}:
+    if lowered in {"ding", "button_press"} or "ding" in lowered:
         return "ding"
-    if lowered in {"motion", "motion_detected"}:
+    if (
+        lowered in {"motion", "motion_detected", "human", "person", "vehicle", "package", "animal"}
+        or "motion" in lowered
+    ):
         return "motion"
     if lowered == "on_demand":
         return "on_demand"
@@ -61,6 +64,9 @@ def parse_fcm_push_payload(
 ) -> ParsedPushEvent | None:
     raw_data = payload.get("data")
     envelope: dict[str, Any] = raw_data if isinstance(raw_data, dict) else payload
+
+    raw_device = envelope.get("device")
+    device_obj: dict[str, Any] = raw_device if isinstance(raw_device, dict) else {}
 
     raw_event = envelope.get("event")
     event_obj: dict[str, Any] = raw_event if isinstance(raw_event, dict) else envelope
@@ -76,33 +82,15 @@ def parse_fcm_push_payload(
         ding_obj.get("doorbot_id")
         or event_obj.get("doorbot_id")
         or ding_obj.get("device_id")
+        or device_obj.get("id")
         or "unknown-device"
     )
     device_name = str(
         ding_obj.get("doorbot_description")
         or event_obj.get("doorbot_description")
         or ding_obj.get("device_name")
+        or device_obj.get("name")
         or f"Camera {device_id}"
-    )
-
-    raw_kind = ding_obj.get("kind") or event_obj.get("subtype") or event_obj.get("kind")
-    kind = _normalize_kind(str(raw_kind) if raw_kind is not None else None)
-
-    cv_props = envelope.get("cv_properties")
-    cv_detection = cv_props.get("detection_type") if isinstance(cv_props, dict) else None
-    raw_detection = (
-        ding_obj.get("detection_type")
-        or event_obj.get("detection_type")
-        or cv_detection
-    )
-    detection_type = normalize_structured_detection(
-        str(raw_detection) if raw_detection is not None else None,
-        kind,
-    )
-
-    raw_provider = event_obj.get("description_provider") or ding_obj.get("description_provider")
-    description_provider = (
-        str(raw_provider).strip().lower() if raw_provider is not None else None
     )
 
     raw_android_cfg = envelope.get("android_config")
@@ -111,6 +99,39 @@ def parse_fcm_push_payload(
     else:
         top_android_cfg = payload.get("android_config")
         android_cfg = top_android_cfg if isinstance(top_android_cfg, dict) else {}
+
+    raw_kind = (
+        ding_obj.get("kind")
+        or event_obj.get("kind")
+        or android_cfg.get("category")
+        or ding_obj.get("subtype")
+        or event_obj.get("subtype")
+    )
+    kind = _normalize_kind(str(raw_kind) if raw_kind is not None else None)
+
+    cv_props = envelope.get("cv_properties")
+    cv_detection = cv_props.get("detection_type") if isinstance(cv_props, dict) else None
+    raw_detection = (
+        ding_obj.get("detection_type")
+        or event_obj.get("detection_type")
+        or cv_detection
+        or ding_obj.get("subtype")
+        or event_obj.get("subtype")
+    )
+    detection_type = normalize_structured_detection(
+        str(raw_detection) if raw_detection is not None else None,
+        kind,
+    )
+
+    raw_provider = (
+        event_obj.get("description_provider")
+        or ding_obj.get("description_provider")
+        or envelope.get("description_provider")
+        or android_cfg.get("description_provider")
+    )
+    description_provider = (
+        str(raw_provider).strip().lower() if raw_provider is not None else None
+    )
 
     raw_body = android_cfg.get("body")
     ring_description: str | None = None

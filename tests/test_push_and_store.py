@@ -181,6 +181,73 @@ class PushAndStoreTests(unittest.TestCase):
             self.assertFalse(old_frame.exists())
             self.assertTrue(fresh_frame.exists())
 
+    def test_ring_auth_cli_token_envelope_and_raw_fcm_notification_extraction(self) -> None:
+        import json
+
+        from ring_summarizer.ring_adapter import (
+            decode_ring_refresh_token_envelope,
+            encode_ring_refresh_token_envelope,
+            extract_fcm_notification_payload,
+            extract_video_devices,
+        )
+
+        wrapped = encode_ring_refresh_token_envelope("raw-oauth-rt-123", "hw-uuid-999")
+        rt, hid = decode_ring_refresh_token_envelope(wrapped)
+        self.assertEqual(rt, "raw-oauth-rt-123")
+        self.assertEqual(hid, "hw-uuid-999")
+
+        raw_rt, raw_hid = decode_ring_refresh_token_envelope("plain-refresh-token")
+        self.assertEqual(raw_rt, "plain-refresh-token")
+        self.assertIsNone(raw_hid)
+
+        fcm_notification = {
+            "data": {
+                "data": json.dumps(
+                    {
+                        "device": {"id": 4242, "name": "Driveway Cam", "kind": "stickup_cam"},
+                        "event": {
+                            "ding": {
+                                "id": "evt-fcm-raw-1",
+                                "subtype": "human",
+                                "created_at": "2026-12-03T18:00:00Z",
+                            },
+                            "description_provider": "llm",
+                        },
+                    }
+                ),
+                "android_config": json.dumps(
+                    {
+                        "category": "com.ring.push.MOTION_DETECTION",
+                        "body": "A person walked down the driveway carrying a box.",
+                    }
+                ),
+            }
+        }
+        extracted = extract_fcm_notification_payload(fcm_notification)
+        assert extracted is not None
+        parsed = parse_fcm_push_payload(extracted, allow_native_description=True)
+        assert parsed is not None
+        self.assertEqual(parsed.event_id, "evt-fcm-raw-1")
+        self.assertEqual(parsed.device_id, "4242")
+        self.assertEqual(parsed.device_name, "Driveway Cam")
+        self.assertEqual(parsed.kind, "motion")
+        self.assertEqual(parsed.detection_type, "person")
+        self.assertEqual(parsed.description_provider, "llm")
+        self.assertEqual(
+            parsed.ring_description,
+            "A person walked down the driveway carrying a box.",
+        )
+
+        class _FakeCam:
+            def __init__(self, dev_id: int) -> None:
+                self.id = dev_id
+
+        class _FakeRingDevices:
+            video_devices = [_FakeCam(1), _FakeCam(2), _FakeCam(1)]
+
+        extracted_devs = extract_video_devices(_FakeRingDevices())
+        self.assertEqual([d.id for d in extracted_devs], [1, 2])
+
 
 if __name__ == "__main__":
     unittest.main()

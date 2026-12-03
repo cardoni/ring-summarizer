@@ -12,7 +12,11 @@ from ring_summarizer.media import apply_privacy_zones_to_jpeg, extract_silent_fr
 from ring_summarizer.models import CameraDevice, EventRecord, HealthSnapshot
 from ring_summarizer.push_parser import parse_fcm_push_payload
 from ring_summarizer.resilience import ResilienceTracker
-from ring_summarizer.ring_adapter import ReadOnlyRingAdapter
+from ring_summarizer.ring_adapter import (
+    HistoryEventItem,
+    LivePythonRingAdapter,
+    ReadOnlyRingAdapter,
+)
 from ring_summarizer.spike import load_spike_status
 from ring_summarizer.store import EventStore
 from ring_summarizer.vision import VisionDescriber, VisionGuardrailRejectedError
@@ -78,12 +82,12 @@ class IngestCoordinator:
         )
         return record
 
-    def poll_history_once(self, *, now: datetime | None = None) -> int:
-        current = now or datetime.now(tz=UTC)
-        if self._resilience.reauth_required or self._resilience.is_in_backoff(now=current):
-            return 0
-
-        items = self._ring.fetch_recent_history()
+    def _ingest_history_items(
+        self,
+        items: list[HistoryEventItem],
+        *,
+        current: datetime,
+    ) -> int:
         new_count = 0
         for item in items:
             _, created_new = self._store.upsert_from_history(
@@ -100,6 +104,39 @@ class IngestCoordinator:
         self._resilience.record_request_success()
         self._resilience.record_poll(new_events=new_count, now=current)
         return new_count
+
+    def poll_history_once(self, *, now: datetime | None = None) -> int:
+        current = now or datetime.now(tz=UTC)
+        if self._resilience.reauth_required or self._resilience.is_in_backoff(now=current):
+            return 0
+
+        items = self._ring.fetch_recent_history()
+        return self._ingest_history_items(items, current=current)
+
+    async def async_poll_history_once(self, *, now: datetime | None = None) -> int:
+        current = now or datetime.now(tz=UTC)
+        if self._resilience.reauth_required or self._resilience.is_in_backoff(now=current):
+            return 0
+
+        if isinstance(self._ring, LivePythonRingAdapter):
+            items = await self._ring.async_fetch_recent_history()
+        else:
+            items = self._ring.fetch_recent_history()
+        return self._ingest_history_items(items, current=current)
+
+    async def async_run_vision_fallback_once(self, *, now: datetime | None = None) -> int:
+        current = now or datetime.now(tz=UTC)
+        if self._resilience.reauth_required:
+            return 0
+        if self._settings.vision_provider == "disabled":
+            grace_cutoff = current - timedelta(seconds=self._settings.vision_grace_seconds)
+            candidates = self._store.list_candidates_for_vision_fallback(older_than=grace_cutoff)
+            for event in candidates:
+                self._store.set_null_reason(
+                    event.event_id, "vision_disabled_and_no_ring_llm_push"
+                )
+            return 0
+        return self.run_vision_fallback_once(now=current)
 
     def run_vision_fallback_once(self, *, now: datetime | None = None) -> int:
         current = now or datetime.now(tz=UTC)
@@ -220,6 +257,10 @@ class IngestCoordinator:
         else:
             overall = "ok"
 
+        token_rotations = self._resilience.token_rotations
+        if isinstance(self._ring, LivePythonRingAdapter):
+            token_rotations = max(token_rotations, self._ring.token_rotation_count)
+
         return HealthSnapshot(
             status=overall,  # type: ignore[arg-type]
             reauth_required=self._resilience.reauth_required,
@@ -232,7 +273,7 @@ class IngestCoordinator:
             history_events_polled=self._resilience.history_events_polled,
             vision_fallbacks_run=self._resilience.vision_fallbacks_run,
             daily_media_fetches_used=self._resilience.daily_media_fetches_used,
-            token_rotations=self._resilience.token_rotations,
+            token_rotations=token_rotations,
             last_push_at=(
                 self._resilience.last_push_at.isoformat()
                 if self._resilience.last_push_at

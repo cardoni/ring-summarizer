@@ -21,8 +21,10 @@ kill_timeout = "15s"
   NATIVE_PUSH_MODE = "auto"
   VISION_PROVIDER = "disabled"
   ALLOW_CLOUD_VISION = "false"
-  DEMO_MODE = "true"
+  DEMO_MODE = "false"
   PORT = "8080"
+  # Set ALLOWED_EMAILS, PUBLIC_BASE_URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
+  # SESSION_SECRET, RING_TOKEN_ENCRYPTION_KEY, and RING_INITIAL_REFRESH_TOKEN via `flyctl secrets set`.
 
 [[mounts]]
   source = "ring_data"

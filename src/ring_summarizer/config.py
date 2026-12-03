@@ -17,6 +17,14 @@ def _parse_bool(raw: str | None, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_email_allowlist(raw: str | None) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    return tuple(
+        item.strip().lower() for item in raw.split(",") if item.strip()
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Application settings loaded from environment variables."""
@@ -43,6 +51,11 @@ class Settings:
     token_encryption_key: str = ""
     initial_refresh_token: str = ""
     household_auth_token: str = ""
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    session_secret: str = ""
+    allowed_emails: tuple[str, ...] = ()
+    public_base_url: str = ""
     demo_mode: bool = False
 
     def __post_init__(self) -> None:
@@ -59,6 +72,24 @@ class Settings:
             )
         if self.retention_days_events < 1 or self.retention_days_media < 1:
             raise ValueError("Retention days must be >= 1.")
+        if self.google_oauth_enabled:
+            if not self.google_client_secret.strip():
+                raise ValueError(
+                    "GOOGLE_CLIENT_SECRET is required when GOOGLE_CLIENT_ID is set."
+                )
+            if len(self.session_secret.strip()) < 16:
+                raise ValueError(
+                    "SESSION_SECRET (>= 16 chars) is required when GOOGLE_CLIENT_ID is set."
+                )
+            if not self.allowed_emails:
+                raise ValueError(
+                    "ALLOWED_EMAILS must contain at least one authorized email when "
+                    "GOOGLE_CLIENT_ID is set."
+                )
+
+    @property
+    def google_oauth_enabled(self) -> bool:
+        return bool(self.google_client_id.strip())
 
     @property
     def db_path(self) -> Path:
@@ -120,5 +151,10 @@ class Settings:
             token_encryption_key=src.get("RING_TOKEN_ENCRYPTION_KEY", ""),
             initial_refresh_token=src.get("RING_INITIAL_REFRESH_TOKEN", ""),
             household_auth_token=src.get("HOUSEHOLD_AUTH_TOKEN", ""),
+            google_client_id=src.get("GOOGLE_CLIENT_ID", ""),
+            google_client_secret=src.get("GOOGLE_CLIENT_SECRET", ""),
+            session_secret=src.get("SESSION_SECRET", ""),
+            allowed_emails=_parse_email_allowlist(src.get("ALLOWED_EMAILS")),
+            public_base_url=src.get("PUBLIC_BASE_URL", ""),
             demo_mode=_parse_bool(src.get("DEMO_MODE"), default=False),
         )

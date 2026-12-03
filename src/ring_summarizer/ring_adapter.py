@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from PIL import Image, ImageDraw
 
+from ring_summarizer.logging_guard import configure_redacted_logging
 from ring_summarizer.models import (
     CameraDevice,
     DetectionType,
@@ -19,6 +22,96 @@ from ring_summarizer.models import (
     normalize_structured_detection,
 )
 from ring_summarizer.token_store import EncryptedTokenStore
+
+logger = configure_redacted_logging()
+
+
+def decode_ring_refresh_token_envelope(stored_token: str) -> tuple[str, str | None]:
+    """Extract `(raw_refresh_token, hardware_id)` from raw or `ring-auth-cli` base64 JSON."""
+    cleaned = stored_token.strip()
+    if not cleaned:
+        return "", None
+    try:
+        padded = cleaned + "=" * (-len(cleaned) % 4)
+        decoded = base64.b64decode(padded.encode("ascii")).decode("utf-8")
+        parsed = json.loads(decoded)
+    except (ValueError, UnicodeDecodeError):
+        return cleaned, None
+    if isinstance(parsed, dict):
+        rt = parsed.get("rt") or parsed.get("refresh_token")
+        hid = parsed.get("hid") or parsed.get("hardware_id")
+        if isinstance(rt, str) and rt.strip():
+            return rt.strip(), (str(hid).strip() if hid else None)
+    return cleaned, None
+
+
+def encode_ring_refresh_token_envelope(refresh_token: str, hardware_id: str | None) -> str:
+    """Preserve `hardware_id` alongside rotated refresh tokens so restarts reuse the same hid."""
+    if not hardware_id:
+        return refresh_token
+    raw = json.dumps(
+        {"rt": refresh_token, "hid": hardware_id},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.b64encode(raw).decode("ascii")
+
+
+def extract_video_devices(devices_obj: Any) -> list[Any]:
+    """Extract unique camera/doorbell devices from either `RingDevices` or a legacy `dict`."""
+    if isinstance(devices_obj, dict):
+        combined = (
+            list(devices_obj.get("authorized_doorbots", []))
+            + list(devices_obj.get("doorbots", []))
+            + list(devices_obj.get("stickup_cams", []))
+        )
+    elif hasattr(devices_obj, "video_devices"):
+        combined = list(devices_obj.video_devices)
+    else:
+        combined = (
+            list(getattr(devices_obj, "authorized_doorbots", []))
+            + list(getattr(devices_obj, "doorbots", []))
+            + list(getattr(devices_obj, "stickup_cams", []))
+        )
+    seen: set[str] = set()
+    unique: list[Any] = []
+    for dev in combined:
+        dev_id = str(getattr(dev, "id", getattr(dev, "device_id", id(dev))))
+        if dev_id not in seen:
+            seen.add(dev_id)
+            unique.append(dev)
+    return unique
+
+
+def extract_fcm_notification_payload(
+    notification: dict[str, Any],
+    *,
+    is_update: bool = False,
+) -> dict[str, Any] | None:
+    """Decode raw FCM notification strings (`data` + `android_config`) preserving LLM prose."""
+    msg_data = notification.get("data")
+    if not isinstance(msg_data, dict):
+        return None
+    raw_data = msg_data.get("data")
+    raw_android = msg_data.get("android_config")
+    if not isinstance(raw_data, str) or not isinstance(raw_android, str):
+        return None
+    try:
+        parsed_data = json.loads(raw_data)
+        parsed_android = json.loads(raw_android)
+    except ValueError:
+        return None
+    if not isinstance(parsed_data, dict) or not isinstance(parsed_android, dict):
+        return None
+    if is_update:
+        event_obj = parsed_data.get("event")
+        if isinstance(event_obj, dict):
+            event_obj["is_update"] = True
+        else:
+            parsed_data["is_update"] = True
+    return {
+        "data": parsed_data,
+        "android_config": parsed_android,
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,19 +162,34 @@ class LivePythonRingAdapter:
                 "refresh token to `ring-summarizer auth-bootstrap --token <TOKEN>`."
             )
 
+        raw_refresh_token, hardware_id = decode_ring_refresh_token_envelope(refresh_token)
         self._token_store = token_store
+        self._hardware_id = hardware_id
         self._auth = Auth(
             user_agent,
-            {"refresh_token": refresh_token},
+            {"refresh_token": raw_refresh_token},
             token_updater=self._handle_token_update,
+            hardware_id=hardware_id,
         )
         self._ring = Ring(self._auth)
         self._listener: Any = None
+        self._seen_push_ids: set[str] = set()
+
+    @property
+    def token_rotation_count(self) -> int:
+        meta = self._token_store.load_metadata()
+        return meta.rotation_count if meta else 0
 
     def _handle_token_update(self, token_dict: dict[str, Any]) -> None:
         new_rt = token_dict.get("refresh_token")
         if isinstance(new_rt, str) and new_rt.strip():
-            self._token_store.on_refresh_token_updated(new_rt)
+            persisted = encode_ring_refresh_token_envelope(new_rt.strip(), self._hardware_id)
+            self._token_store.on_refresh_token_updated(persisted)
+
+    async def ensure_authenticated(self) -> None:
+        token_dict = getattr(self._auth, "_token", None)
+        if not isinstance(token_dict, dict) or not token_dict.get("access_token"):
+            await self._auth.async_refresh_tokens()
 
     def _run_sync(self, coro: Any) -> Any:
         try:
@@ -93,16 +201,17 @@ class LivePythonRingAdapter:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(asyncio.run, coro).result(timeout=30)
 
-    def _all_doorbots(self) -> list[Any]:
-        self._run_sync(self._ring.async_update_data())
-        devs = self._ring.devices()
-        return list(devs.get("authorized_doorbots", [])) + list(devs.get("doorbots", [])) + list(
-            devs.get("stickup_cams", [])
-        )
+    async def _async_all_doorbots(self) -> list[Any]:
+        await self.ensure_authenticated()
+        await self._ring.async_update_data()
+        return extract_video_devices(self._ring.devices())
 
-    def list_cameras(self) -> list[CameraDevice]:
+    def _all_doorbots(self) -> list[Any]:
+        return list(self._run_sync(self._async_all_doorbots()))
+
+    async def async_list_cameras(self) -> list[CameraDevice]:
         cameras: list[CameraDevice] = []
-        for dev in self._all_doorbots():
+        for dev in await self._async_all_doorbots():
             battery = bool(getattr(dev, "battery_life", None) is not None)
             cameras.append(
                 CameraDevice(
@@ -115,12 +224,17 @@ class LivePythonRingAdapter:
             )
         return cameras
 
-    def fetch_recent_history(self, *, limit_per_camera: int = 30) -> list[HistoryEventItem]:
+    def list_cameras(self) -> list[CameraDevice]:
+        return list(self._run_sync(self.async_list_cameras()))
+
+    async def async_fetch_recent_history(
+        self, *, limit_per_camera: int = 30
+    ) -> list[HistoryEventItem]:
         items: list[HistoryEventItem] = []
-        for dev in self._all_doorbots():
+        for dev in await self._async_all_doorbots():
             dev_id = str(getattr(dev, "id", getattr(dev, "device_id", "")))
             dev_name = str(getattr(dev, "name", "Ring Camera"))
-            raw_events = self._run_sync(dev.async_history(limit=limit_per_camera))
+            raw_events = await dev.async_history(limit=limit_per_camera)
             for raw in raw_events or []:
                 if isinstance(raw, dict):
                     items.append(
@@ -128,30 +242,74 @@ class LivePythonRingAdapter:
                     )
         return items
 
-    def fetch_snapshot_jpeg(self, device_id: str, *, event_id: str | None = None) -> bytes | None:
-        for dev in self._all_doorbots():
+    def fetch_recent_history(self, *, limit_per_camera: int = 30) -> list[HistoryEventItem]:
+        return list(
+            self._run_sync(self.async_fetch_recent_history(limit_per_camera=limit_per_camera))
+        )
+
+    async def async_fetch_snapshot_jpeg(
+        self, device_id: str, *, event_id: str | None = None
+    ) -> bytes | None:
+        for dev in await self._async_all_doorbots():
             if str(getattr(dev, "id", getattr(dev, "device_id", ""))) == device_id:
-                snap = self._run_sync(dev.async_get_snapshot())
+                snap = await dev.async_get_snapshot()
                 return bytes(snap) if snap else None
         return None
 
-    def fetch_recording_url(self, device_id: str, event_id: str) -> str | None:
-        for dev in self._all_doorbots():
+    def fetch_snapshot_jpeg(self, device_id: str, *, event_id: str | None = None) -> bytes | None:
+        result = self._run_sync(self.async_fetch_snapshot_jpeg(device_id, event_id=event_id))
+        return bytes(result) if isinstance(result, (bytes, bytearray)) else None
+
+    async def async_fetch_recording_url(self, device_id: str, event_id: str) -> str | None:
+        for dev in await self._async_all_doorbots():
             if str(getattr(dev, "id", getattr(dev, "device_id", ""))) == device_id:
-                url = self._run_sync(dev.async_recording_url(int(event_id)))
+                url = await dev.async_recording_url(int(event_id))
                 return str(url) if url else None
         return None
+
+    def fetch_recording_url(self, device_id: str, event_id: str) -> str | None:
+        result = self._run_sync(self.async_fetch_recording_url(device_id, event_id))
+        return str(result) if result else None
 
     async def start_push_listener(
         self,
         on_push_payload: Callable[[dict[str, Any]], Any],
-    ) -> None:
+    ) -> bool:
         from ring_doorbell.listen import RingEventListener  # type: ignore[import-not-found]
 
+        await self.ensure_authenticated()
         await self._ring.async_update_data()
-        listener = RingEventListener(self._ring)
 
-        def _callback(ring_event: Any) -> None:
+        seen_push_ids = self._seen_push_ids
+
+        class _RawFcmCapturingListener(RingEventListener):  # type: ignore[misc]
+            def _on_notification(
+                self,
+                notification: dict[str, Any],
+                persistent_id: str,
+                obj: Any | None = None,
+            ) -> None:
+                raw_payload = extract_fcm_notification_payload(notification)
+                if raw_payload is not None:
+                    event_id = str(
+                        raw_payload.get("data", {})
+                        .get("event", {})
+                        .get("ding", {})
+                        .get("id", "")
+                    )
+                    if event_id and event_id in seen_push_ids:
+                        raw_payload["data"].setdefault("event", {})["is_update"] = True
+                    elif event_id:
+                        seen_push_ids.add(event_id)
+                        if len(seen_push_ids) > 2000:
+                            seen_push_ids.clear()
+                    on_push_payload(raw_payload)
+                    return
+                super()._on_notification(notification, persistent_id, obj)
+
+        listener = _RawFcmCapturingListener(self._ring)
+
+        def _legacy_callback(ring_event: Any) -> None:
             payload: dict[str, Any] = {
                 "data": {
                     "event": {
@@ -175,8 +333,23 @@ class LivePythonRingAdapter:
             }
             on_push_payload(payload)
 
-        await listener.start(_callback)
+        listener.add_notification_callback(_legacy_callback)
+        started = bool(await listener.start(timeout=30))
         self._listener = listener
+        logger.info("Ring FCM push listener started=%s", started)
+        return started
+
+    async def async_close(self) -> None:
+        if self._listener is not None:
+            stop_fn = getattr(self._listener, "stop", None)
+            if callable(stop_fn):
+                res = stop_fn()
+                if asyncio.iscoroutine(res):
+                    await res
+            self._listener = None
+        close_fn = getattr(self._auth, "async_close", None)
+        if callable(close_fn):
+            await close_fn()
 
 
 class SyntheticDemoRingAdapter:
@@ -259,7 +432,7 @@ def map_raw_ring_history_dict(
     )
     created_raw = raw.get("created_at")
     if isinstance(created_raw, datetime):
-        created_at = created_raw
+        created_at = created_raw if created_raw.tzinfo else created_raw.replace(tzinfo=UTC)
     else:
         created_at = datetime.fromisoformat(str(created_raw).replace("Z", "+00:00"))
     return HistoryEventItem(
