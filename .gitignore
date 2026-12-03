@@ -1,0 +1,27 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+
+# Secrets & local runtime data (NEVER commit tokens, real descriptions, or media)
+.env
+.env.*
+!.env.example
+data/
+.scratch/
+*.enc
+*.db
+*.db-journal
+*.db-wal
+*.mp4
+*.wav
+*.mp3
+*.m4a
+*.aac
