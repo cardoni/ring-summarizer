@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,9 +25,10 @@ from ring_summarizer.vision import (
 
 class GuardrailTests(unittest.TestCase):
     def test_ffmpeg_command_strictly_strips_audio_and_forbids_audio_outputs(self) -> None:
+        tmp_root = Path(tempfile.gettempdir())
         cmd = build_video_only_ffmpeg_cmd(
             "https://example.invalid/clip.mp4",
-            Path("/tmp/ev_frame_%02d.jpg"),
+            tmp_root / "ev_frame_%02d.jpg",
             max_seconds=5,
             max_frames=3,
         )
@@ -38,7 +40,7 @@ class GuardrailTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build_video_only_ffmpeg_cmd(
                     "https://example.invalid/clip.mp4",
-                    Path(f"/tmp/extracted{forbidden_ext}"),
+                    tmp_root / f"extracted{forbidden_ext}",
                 )
 
     def test_vision_prompt_and_sanitizer_forbid_facial_id_and_motive_speculation(self) -> None:
@@ -61,7 +63,7 @@ class GuardrailTests(unittest.TestCase):
     def test_cloud_vision_requires_explicit_opt_in(self) -> None:
         with self.assertRaises(ValueError):
             Settings(
-                data_dir=Path("/tmp/ring-test"),
+                data_dir=Path(tempfile.gettempdir()) / "ring-test",
                 vision_provider="openai_compatible",
                 allow_cloud_vision=False,
             )
@@ -79,8 +81,8 @@ class GuardrailTests(unittest.TestCase):
         self.assertEqual(normalize_structured_detection(None, "ding"), "ding")
 
     def test_descriptions_and_tokens_redacted_from_repr_str_and_logs(self) -> None:
-        secret_sentence = "SYNTHETIC_SECRET_SENTENCE_DO_NOT_LOG_9912"
-        secret_token = "rt_super_secret_rotating_token_8841"
+        secret_sentence = "SYNTHETIC_SECRET_SENTENCE_DO_NOT_LOG_9912"  # noqa: S105
+        secret_token = "rt_super_secret_rotating_token_8841"  # noqa: S105
         rec = EventRecord(
             event_id="ev-redact-1",
             device_id="cam-1",

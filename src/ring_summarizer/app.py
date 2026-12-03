@@ -19,6 +19,7 @@ from ring_summarizer.cli import build_ring_adapter, build_vision_describer
 from ring_summarizer.config import Settings
 from ring_summarizer.demo_seed import seed_synthetic_household_day
 from ring_summarizer.ingest import IngestCoordinator
+from ring_summarizer.logging_guard import configure_redacted_logging
 from ring_summarizer.report import DailyActivityReport, build_daily_report, write_daily_report_file
 from ring_summarizer.retention import run_retention_cleanup
 from ring_summarizer.ring_adapter import LivePythonRingAdapter, SyntheticDemoRingAdapter
@@ -33,7 +34,8 @@ def _render_dashboard_html(
 ) -> str:
     escaped_md = html.escape(report.markdown)
     date_links = " ".join(
-        f'<a class="pill {"active" if d == report.date_str else ""}" href="/reports/{html.escape(d)}">{html.escape(d)}</a>'
+        f'<a class="pill {"active" if d == report.date_str else ""}" '
+        f'href="/reports/{html.escape(d)}">{html.escape(d)}</a>'
         for d in available_dates
     )
     status_badge = html.escape(str(health.get("status", "ok")).upper())
@@ -71,7 +73,11 @@ def _render_dashboard_html(
             body_txt = (
                 html.escape(entry.description)
                 if entry.description
-                else f"<em>Motion ({html.escape(entry.detection_type)}) — no description available ({html.escape(entry.null_reason or 'n/a')}).</em>"
+                else (
+                    f"<em>Motion ({html.escape(entry.detection_type)}) — "
+                    "no description available "
+                    f"({html.escape(entry.null_reason or 'n/a')}).</em>"
+                )
             )
             collapse_tag = (
                 f' <span class="collapse-note">collapsed {entry.collapsed_count} events</span>'
@@ -96,6 +102,14 @@ def _render_dashboard_html(
         else "<li>None flagged for this day.</li>"
     )
 
+    empty_card = (
+        '<section class="card"><p>No camera events recorded for this date.</p></section>'
+    )
+    cards_html = "".join(camera_cards) if camera_cards else empty_card
+    spike_status = html.escape(str(health.get("spike_gate_status")))
+    ring_total = report.totals_by_source.get("ring-native", 0)
+    vision_total = report.totals_by_source.get("own-vision", 0)
+
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -108,33 +122,71 @@ def _render_dashboard_html(
       --bg: #0f172a; --panel: #1e293b; --border: #334155; --text: #f1f5f9; --muted: #94a3b8;
       --ring: #0ea5e9; --vision: #10b981; --none: #64748b; --warn: #f59e0b; --err: #ef4444;
     }}
-    body {{ font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 1.5rem; line-height: 1.5; }}
+    body {{
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text);
+      margin: 0; padding: 1.5rem; line-height: 1.5;
+    }}
     .wrap {{ max-width: 920px; margin: 0 auto; }}
-    header {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: 1.25rem; }}
+    header {{
+      display: flex; flex-wrap: wrap; justify-content: space-between;
+      align-items: center; gap: 1rem; margin-bottom: 1.25rem;
+    }}
     h1 {{ font-size: 1.45rem; margin: 0; }}
     .meta {{ color: var(--muted); font-size: 0.88rem; }}
     .pills {{ display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.25rem; }}
-    .pill {{ padding: 0.3rem 0.7rem; border-radius: 999px; background: var(--panel); color: var(--text); text-decoration: none; border: 1px solid var(--border); font-size: 0.85rem; }}
+    .pill {{
+      padding: 0.3rem 0.7rem; border-radius: 999px; background: var(--panel);
+      color: var(--text); text-decoration: none; border: 1px solid var(--border);
+      font-size: 0.85rem;
+    }}
     .pill.active {{ border-color: var(--ring); background: rgba(14,165,233,0.18); }}
-    .kpis {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.75rem; margin-bottom: 1.25rem; }}
-    .kpi {{ background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 0.85rem 1rem; }}
+    .kpis {{
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 0.75rem; margin-bottom: 1.25rem;
+    }}
+    .kpi {{
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 0.85rem 1rem;
+    }}
     .kpi .val {{ font-size: 1.35rem; font-weight: 700; }}
     .kpi .lbl {{ font-size: 0.8rem; color: var(--muted); }}
-    .card {{ background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 1.1rem 1.25rem; margin-bottom: 1rem; }}
+    .card {{
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 1.1rem 1.25rem; margin-bottom: 1rem;
+    }}
     .card h2 {{ margin-top: 0; font-size: 1.1rem; }}
     .card h2 small {{ color: var(--muted); font-weight: 400; }}
     ul.timeline {{ list-style: none; padding: 0; margin: 0; }}
-    ul.timeline li {{ display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.55rem; padding: 0.55rem 0; border-top: 1px solid var(--border); }}
-    .time {{ font-family: ui-monospace, monospace; font-size: 0.88rem; color: var(--muted); min-width: 3.1rem; }}
+    ul.timeline li {{
+      display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.55rem;
+      padding: 0.55rem 0; border-top: 1px solid var(--border);
+    }}
+    .time {{
+      font-family: ui-monospace, monospace; font-size: 0.88rem;
+      color: var(--muted); min-width: 3.1rem;
+    }}
     .badge {{ font-size: 0.73rem; font-weight: 600; padding: 0.15rem 0.5rem; border-radius: 6px; }}
     .src-ring {{ background: rgba(14,165,233,0.2); color: #7dd3fc; }}
     .src-vision {{ background: rgba(16,185,129,0.2); color: #6ee7b7; }}
     .src-none {{ background: rgba(100,116,139,0.25); color: #cbd5e1; }}
-    .det {{ font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); min-width: 4.4rem; }}
+    .det {{
+      font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em;
+      color: var(--muted); min-width: 4.4rem;
+    }}
     .collapse-note {{ font-size: 0.78rem; color: var(--warn); }}
-    .alert-error {{ background: rgba(239,68,68,0.18); border: 1px solid var(--err); padding: 0.85rem 1rem; border-radius: 10px; margin-bottom: 1rem; }}
-    .alert-warn {{ background: rgba(245,158,11,0.18); border: 1px solid var(--warn); padding: 0.85rem 1rem; border-radius: 10px; margin-bottom: 1rem; }}
-    pre {{ background: #0b1120; border: 1px solid var(--border); border-radius: 8px; padding: 1rem; overflow-x: auto; font-size: 0.83rem; white-space: pre-wrap; }}
+    .alert-error {{
+      background: rgba(239,68,68,0.18); border: 1px solid var(--err);
+      padding: 0.85rem 1rem; border-radius: 10px; margin-bottom: 1rem;
+    }}
+    .alert-warn {{
+      background: rgba(245,158,11,0.18); border: 1px solid var(--warn);
+      padding: 0.85rem 1rem; border-radius: 10px; margin-bottom: 1rem;
+    }}
+    pre {{
+      background: #0b1120; border: 1px solid var(--border); border-radius: 8px;
+      padding: 1rem; overflow-x: auto; font-size: 0.83rem; white-space: pre-wrap;
+    }}
   </style>
 </head>
 <body>
@@ -142,21 +194,40 @@ def _render_dashboard_html(
     <header>
       <div>
         <h1>ring-summarizer &mdash; {html.escape(report.date_str)}</h1>
-        <div class="meta">Single-household read-only digest &bull; No audio (<code>ffmpeg -an</code>) &bull; No facial ID &bull; Health: <strong>{status_badge}</strong> (Spike gate: <code>{html.escape(str(health.get("spike_gate_status")))}</code>)</div>
+        <div class="meta">
+          Single-household read-only digest &bull; No audio (<code>ffmpeg -an</code>)
+          &bull; No facial ID &bull; Health: <strong>{status_badge}</strong>
+          (Spike gate: <code>{spike_status}</code>)
+        </div>
       </div>
       <div><a class="pill" href="/reports/{html.escape(report.date_str)}.md">Raw Markdown</a></div>
     </header>
     {reauth_banner}
     <nav class="pills">{date_links}</nav>
     <div class="kpis">
-      <div class="kpi"><div class="val">{report.total_raw_events}</div><div class="lbl">Raw Ring Events (Reconciled)</div></div>
-      <div class="kpi"><div class="val">{report.totals_by_source.get("ring-native", 0)}</div><div class="lbl">[Ring] Native LLM Sentences</div></div>
-      <div class="kpi"><div class="val">{report.totals_by_source.get("own-vision", 0)}</div><div class="lbl">[Own Vision] Silent-Frame Sentences</div></div>
-      <div class="kpi"><div class="val">{len(report.heuristic_findings)}</div><div class="lbl">Heuristic Inferences</div></div>
+      <div class="kpi">
+        <div class="val">{report.total_raw_events}</div>
+        <div class="lbl">Raw Ring Events (Reconciled)</div>
+      </div>
+      <div class="kpi">
+        <div class="val">{ring_total}</div>
+        <div class="lbl">[Ring] Native LLM Sentences</div>
+      </div>
+      <div class="kpi">
+        <div class="val">{vision_total}</div>
+        <div class="lbl">[Own Vision] Silent-Frame Sentences</div>
+      </div>
+      <div class="kpi">
+        <div class="val">{len(report.heuristic_findings)}</div>
+        <div class="lbl">Heuristic Inferences</div>
+      </div>
     </div>
-    {"".join(camera_cards) if camera_cards else '<section class="card"><p>No camera events recorded for this date.</p></section>'}
+    {cards_html}
     <section class="card">
-      <h2>Overnight &amp; Notable <small>(Heuristic Inferences &mdash; Separate from Observations)</small></h2>
+      <h2>
+        Overnight &amp; Notable
+        <small>(Heuristic Inferences &mdash; Separate from Observations)</small>
+      </h2>
       <ul>{heur_items}</ul>
     </section>
     <section class="card">
@@ -239,7 +310,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                     last_generated_for = yesterday_str
             except Exception:  # noqa: BLE001
-                pass
+                configure_redacted_logging().warning(
+                    "Background maintenance cycle failed; retrying after poll interval."
+                )
             await asyncio.sleep(cfg.history_poll_interval_seconds)
 
     @asynccontextmanager_lifespan

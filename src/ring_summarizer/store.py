@@ -43,8 +43,8 @@ def _row_to_record(row: sqlite3.Row) -> EventRecord:
         device_id=str(row["device_id"]),
         device_name=str(row["device_name"]),
         created_at=created,
-        kind=row["kind"],  # type: ignore[arg-type]
-        detection_type=row["detection_type"],  # type: ignore[arg-type]
+        kind=row["kind"],
+        detection_type=row["detection_type"],
         riid=row["riid"],
         description_provider=row["description_provider"],
         ring_description=row["ring_description"],
@@ -130,7 +130,9 @@ class EventStore:
             if existing.detection_type == "other" and push.detection_type != "other"
             else existing.detection_type
         )
-        new_null_reason = None if (new_ring_desc or existing.own_description) else existing.null_reason
+        new_null_reason = (
+            None if (new_ring_desc or existing.own_description) else existing.null_reason
+        )
 
         with self._connect() as conn:
             conn.execute(
@@ -257,7 +259,11 @@ class EventStore:
                 SELECT * FROM events
                  WHERE ring_description IS NULL
                    AND own_description IS NULL
-                   AND (null_reason IS NULL OR null_reason LIKE 'push_provider_%' OR null_reason = 'history_poll_no_push')
+                   AND (
+                       null_reason IS NULL
+                       OR null_reason LIKE 'push_provider_%'
+                       OR null_reason = 'history_poll_no_push'
+                   )
                    AND created_epoch <= ?
                  ORDER BY created_epoch ASC
                  LIMIT ?

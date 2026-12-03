@@ -59,14 +59,13 @@ def parse_fcm_push_payload(
     *,
     allow_native_description: bool = True,
 ) -> ParsedPushEvent | None:
-    envelope = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    if not isinstance(envelope, dict):
-        return None
+    raw_data = payload.get("data")
+    envelope: dict[str, Any] = raw_data if isinstance(raw_data, dict) else payload
 
-    event_obj = envelope.get("event") if isinstance(envelope.get("event"), dict) else envelope
-    ding_obj = event_obj.get("ding") if isinstance(event_obj.get("ding"), dict) else event_obj
-    if not isinstance(ding_obj, dict):
-        return None
+    raw_event = envelope.get("event")
+    event_obj: dict[str, Any] = raw_event if isinstance(raw_event, dict) else envelope
+    raw_ding = event_obj.get("ding")
+    ding_obj: dict[str, Any] = raw_ding if isinstance(raw_ding, dict) else event_obj
 
     raw_id = ding_obj.get("id") or event_obj.get("id")
     if raw_id is None or str(raw_id).strip() == "":
@@ -106,9 +105,12 @@ def parse_fcm_push_payload(
         str(raw_provider).strip().lower() if raw_provider is not None else None
     )
 
-    android_cfg = envelope.get("android_config")
-    if not isinstance(android_cfg, dict):
-        android_cfg = payload.get("android_config") if isinstance(payload.get("android_config"), dict) else {}
+    raw_android_cfg = envelope.get("android_config")
+    if isinstance(raw_android_cfg, dict):
+        android_cfg: dict[str, Any] = raw_android_cfg
+    else:
+        top_android_cfg = payload.get("android_config")
+        android_cfg = top_android_cfg if isinstance(top_android_cfg, dict) else {}
 
     raw_body = android_cfg.get("body")
     ring_description: str | None = None

@@ -1,4 +1,4 @@
-"""Read-only Ring client adapter protocol, live `python-ring-doorbell` bridge, and demo adapter (§5.7)."""
+"""Read-only Ring client adapter protocol, live `python-ring-doorbell` bridge, and demo adapter."""
 
 from __future__ import annotations
 
@@ -144,7 +144,7 @@ class LivePythonRingAdapter:
 
     async def start_push_listener(
         self,
-        on_push_payload: Callable[[dict[str, Any]], None],
+        on_push_payload: Callable[[dict[str, Any]], Any],
     ) -> None:
         from ring_doorbell.listen import RingEventListener  # type: ignore[import-not-found]
 

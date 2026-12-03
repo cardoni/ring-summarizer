@@ -58,7 +58,10 @@ def seed_synthetic_household_day(
                     "is_update": True,
                 },
                 "android_config": {
-                    "body": "A person in a reflective jacket is walking past the parked sedan toward the street."
+                    "body": (
+                        "A person in a reflective jacket is walking past the parked sedan "
+                        "toward the street."
+                    )
                 },
             }
         },
@@ -172,7 +175,10 @@ def seed_synthetic_household_day(
                     "is_update": True,
                 },
                 "android_config": {
-                    "body": "A courier in a blue vest is pressing the doorbell beside a brown parcel."
+                    "body": (
+                        "A courier in a blue vest is pressing the doorbell "
+                        "beside a brown parcel."
+                    )
                 },
             }
         },

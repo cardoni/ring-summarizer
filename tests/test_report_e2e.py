@@ -1,4 +1,4 @@
-"""End-to-end synthetic day test verifying §4.2 report format, count reconciliation, and FastAPI routes."""
+"""End-to-end synthetic day test verifying §4.2 report format, counts, and FastAPI routes."""
 
 from __future__ import annotations
 
@@ -62,7 +62,8 @@ class EndToEndReportTests(unittest.TestCase):
             self.assertIn("# Daily activity — 2026-12-02", md)
             self.assertIn("## Front Door (4 events: 2 person, 1 package, 1 ding)", md)
             self.assertIn(
-                "- 08:14 — [Ring] A person is walking up the front steps with a leashed black dog. *(collapsed 2 events, 08:14–08:15)*",
+                "- 08:14 — [Ring] A person is walking up the front steps with a leashed "
+                "black dog. *(collapsed 2 events, 08:14–08:15)*",
                 md,
             )
             self.assertIn("- 09:02 — [Own vision]", md)
@@ -80,7 +81,7 @@ class EndToEndReportTests(unittest.TestCase):
                 data_dir=Path(tmp),
                 timezone_name="America/Los_Angeles",
                 demo_mode=True,
-                household_auth_token="household-secret-123",
+                household_auth_token="household-secret-123",  # noqa: S106
             )
             app = create_app(settings)
             with TestClient(app) as client:

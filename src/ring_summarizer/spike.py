@@ -49,7 +49,9 @@ def evaluate_spike_samples(
     two_push_count = sum(1 for s in samples if s.observed_two_push_update)
     delays = [s.second_push_delay_ms for s in samples if s.second_push_delay_ms is not None]
     median_delay = float(statistics.median(delays)) if delays else None
-    det_types = sorted({s.structured_detection_type for s in samples if s.structured_detection_type})
+    det_types = sorted(
+        {s.structured_detection_type for s in samples if s.structured_detection_type}
+    )
 
     now_iso = datetime.now(tz=UTC).isoformat()
     if total < min_samples:
@@ -63,7 +65,10 @@ def evaluate_spike_samples(
             observed_detection_types=det_types,
             match_ratio=round(match_count / total, 4) if total else 0.0,
             status="PENDING_LIVE_VERIFICATION",
-            decision_note=f"Insufficient sample size ({total}/{min_samples}); requires >= {min_samples} events.",
+            decision_note=(
+                f"Insufficient sample size ({total}/{min_samples}); "
+                f"requires >= {min_samples} events."
+            ),
         )
 
     ratio = match_count / total

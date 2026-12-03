@@ -11,7 +11,8 @@ import httpx
 VISION_SYSTEM_PROMPT = (
     "You describe residential security camera still frames in exactly ONE short, factual, "
     "present-tense sentence (maximum 22 words) stating only the main subject, physical action, "
-    "and salient objects (e.g., 'A person is walking up the front steps carrying a cardboard box.'). "
+    "and salient objects "
+    "(e.g., 'A person is walking up the front steps carrying a cardboard box.'). "
     "STRICT PRIVACY RULES: Never name or identify any person, never guess who someone is, "
     "never describe facial features, race, ethnicity, gender identity, or age, and never speculate "
     "about intent, motive, or suspiciousness."

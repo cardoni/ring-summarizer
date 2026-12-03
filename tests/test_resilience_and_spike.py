@@ -1,4 +1,4 @@
-"""Tests for encrypted refresh-token rotation across restarts, 401 circuit breaker, and Phase 1 spike gate."""
+"""Tests for encrypted token rotation, 401 circuit breaker, and Phase 1 spike gate."""
 
 from __future__ import annotations
 

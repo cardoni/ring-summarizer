@@ -90,7 +90,7 @@ def configure_redacted_logging(level: int = logging.INFO) -> logging.Logger:
         handler.addFilter(redactor)
         logger.addHandler(handler)
     else:
-        for handler in logger.handlers:
-            if not any(isinstance(f, RedactingFilter) for f in handler.filters):
-                handler.addFilter(redactor)
+        for existing_handler in logger.handlers:
+            if not any(isinstance(f, RedactingFilter) for f in existing_handler.filters):
+                existing_handler.addFilter(redactor)
     return logger

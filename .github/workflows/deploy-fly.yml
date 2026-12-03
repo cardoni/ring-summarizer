@@ -1,4 +1,4 @@
-name: Deploy to Fly.io
+name: Build & Deploy to Fly.io
 
 on:
   push:
@@ -6,10 +6,17 @@ on:
   workflow_dispatch:
 
 jobs:
+  verify:
+    name: Verify (Ruff, Mypy, Pytest)
+    uses: ./.github/workflows/ci.yml
+
   deploy:
-    name: Deploy single-household instance to Fly.io
+    name: Build and deploy to Fly.io
+    needs: verify
     runs-on: ubuntu-latest
-    concurrency: deploy-group
+    concurrency:
+      group: deploy-fly-main
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: superfly/flyctl-actions/setup-flyctl@master

@@ -122,7 +122,8 @@ def _evaluate_heuristics(
                     camera_name=ev.device_name,
                     summary=(
                         f"{local_dt.strftime('%H:%M')} at {ev.device_name} — "
-                        f"[Heuristic inference: overnight_0000_0500] Structured `{ev.detection_type}` "
+                        "[Heuristic inference: overnight_0000_0500] "
+                        f"Structured `{ev.detection_type}` "
                         "event occurred during quiet hours (00:00–05:00)."
                     ),
                     supporting_event_ids=(ev.event_id,),

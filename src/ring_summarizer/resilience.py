@@ -60,9 +60,9 @@ class ResilienceTracker:
         self.consecutive_transient_errors += 1
         computed = min(
             self.max_backoff_seconds,
-            self.base_backoff_seconds * (2 ** (self.consecutive_transient_errors - 1)),
+            self.base_backoff_seconds * float(2 ** (self.consecutive_transient_errors - 1)),
         )
-        delay = max(computed, retry_after_seconds or 0.0)
+        delay = float(max(computed, retry_after_seconds or 0.0))
         self.backoff_until = current + timedelta(seconds=delay)
         return delay
 
