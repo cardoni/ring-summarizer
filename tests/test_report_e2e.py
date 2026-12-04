@@ -134,12 +134,23 @@ class EndToEndReportTests(unittest.TestCase):
             )
             store.set_null_reason("ev-visible-1", "no_media_available")
 
+            store.upsert_from_history(
+                event_id="ev-old-hidden-1",
+                device_id="cam-quiet",
+                device_name="Quiet Side Yard",
+                created_at=datetime(2026, 11, 20, 18, 0, tzinfo=UTC),
+                kind="motion",
+                detection_type="other",
+            )
+            store.set_null_reason("ev-old-hidden-1", "vision_disabled_and_no_ring_llm_push")
+
             app = create_app(settings)
             with TestClient(app) as client:
                 resp = client.get("/reports/2026-12-03")
                 self.assertEqual(resp.status_code, 200)
                 self.assertNotIn("vision_disabled_and_no_ring_llm_push", resp.text)
                 self.assertNotIn("Quiet Side Yard", resp.text)
+                self.assertNotIn("2026-11-20", resp.text)
                 self.assertIn("Front Door", resp.text)
                 self.assertIn("no_media_available", resp.text)
 

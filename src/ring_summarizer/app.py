@@ -682,7 +682,10 @@ def create_app(
     ) -> str:
         events = store.list_events_for_local_date(date_str, timezone_name=cfg.timezone_name)
         report = build_daily_report(events, date_str=date_str, timezone_name=cfg.timezone_name)
-        dates = store.list_available_dates(timezone_name=cfg.timezone_name) or [date_str]
+        dates = store.list_available_dates(
+            timezone_name=cfg.timezone_name,
+            exclude_null_reasons=HIDDEN_DASHBOARD_NULL_REASONS,
+        ) or [date_str]
         health = dataclasses.asdict(coordinator.health_snapshot())
         return _render_dashboard_html(
             report,
@@ -695,13 +698,14 @@ def create_app(
     def get_index(
         signed_in_email: str | None = Depends(verify_web_auth),  # noqa: B008
     ) -> str:
-        dates = store.list_available_dates(timezone_name=cfg.timezone_name)
+        dates = store.list_available_dates(
+            timezone_name=cfg.timezone_name,
+            exclude_null_reasons=HIDDEN_DASHBOARD_NULL_REASONS,
+        )
         latest = (
             dates[0]
             if dates
-            else (datetime.now(tz=ZoneInfo(cfg.timezone_name)) - timedelta(days=1)).strftime(
-                "%Y-%m-%d"
-            )
+            else datetime.now(tz=ZoneInfo(cfg.timezone_name)).strftime("%Y-%m-%d")
         )
         events = store.list_events_for_local_date(latest, timezone_name=cfg.timezone_name)
         report = build_daily_report(events, date_str=latest, timezone_name=cfg.timezone_name)

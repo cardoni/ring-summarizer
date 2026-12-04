@@ -294,14 +294,30 @@ class EventStore:
             ).fetchall()
         return [_row_to_record(r) for r in rows]
 
-    def list_available_dates(self, *, timezone_name: str = "America/Los_Angeles") -> list[str]:
+    def list_available_dates(
+        self,
+        *,
+        timezone_name: str = "America/Los_Angeles",
+        exclude_null_reasons: frozenset[str] | None = None,
+    ) -> list[str]:
         tz = ZoneInfo(timezone_name)
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT created_at FROM events ORDER BY created_epoch DESC"
+                """
+                SELECT created_at, ring_description, own_description, null_reason
+                  FROM events
+                 ORDER BY created_epoch DESC
+                """
             ).fetchall()
         seen: dict[str, None] = {}
         for row in rows:
+            if (
+                exclude_null_reasons
+                and not row["ring_description"]
+                and not row["own_description"]
+                and row["null_reason"] in exclude_null_reasons
+            ):
+                continue
             dt = datetime.fromisoformat(str(row["created_at"]))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=UTC)

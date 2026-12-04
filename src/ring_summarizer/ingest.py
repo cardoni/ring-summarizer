@@ -130,7 +130,10 @@ class IngestCoordinator:
             return 0
         if self._settings.vision_provider == "disabled":
             grace_cutoff = current - timedelta(seconds=self._settings.vision_grace_seconds)
-            candidates = self._store.list_candidates_for_vision_fallback(older_than=grace_cutoff)
+            candidates = self._store.list_candidates_for_vision_fallback(
+                older_than=grace_cutoff,
+                limit=1000,
+            )
             for event in candidates:
                 self._store.set_null_reason(
                     event.event_id, "vision_disabled_and_no_ring_llm_push"
