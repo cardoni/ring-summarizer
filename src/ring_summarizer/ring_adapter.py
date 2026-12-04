@@ -6,9 +6,13 @@ import asyncio
 import base64
 import io
 import json
+import os
+import re
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Protocol
 
 from PIL import Image, ImageDraw
@@ -82,26 +86,44 @@ def extract_video_devices(devices_obj: Any) -> list[Any]:
     return unique
 
 
+def _decode_json_object(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
 def extract_fcm_notification_payload(
     notification: dict[str, Any],
     *,
     is_update: bool = False,
 ) -> dict[str, Any] | None:
-    """Decode raw FCM notification strings (`data` + `android_config`) preserving LLM prose."""
+    """Decode raw FCM notification (`data` + `android_config`) preserving LLM prose."""
     msg_data = notification.get("data")
     if not isinstance(msg_data, dict):
         return None
-    raw_data = msg_data.get("data")
-    raw_android = msg_data.get("android_config")
-    if not isinstance(raw_data, str) or not isinstance(raw_android, str):
+
+    if "gcmData" in msg_data:
+        gcm_obj = _decode_json_object(msg_data.get("gcmData"))
+        if gcm_obj is None:
+            return None
+        return {"data": gcm_obj}
+
+    parsed_data = _decode_json_object(msg_data.get("data"))
+    if parsed_data is None:
         return None
-    try:
-        parsed_data = json.loads(raw_data)
-        parsed_android = json.loads(raw_android)
-    except ValueError:
-        return None
-    if not isinstance(parsed_data, dict) or not isinstance(parsed_android, dict):
-        return None
+
+    parsed_android = _decode_json_object(msg_data.get("android_config"))
+    if parsed_android is None:
+        fallback_notif = _decode_json_object(notification.get("notification"))
+        parsed_android = fallback_notif or {}
+
     if is_update:
         event_obj = parsed_data.get("event")
         if isinstance(event_obj, dict):
@@ -112,6 +134,125 @@ def extract_fcm_notification_payload(
         "data": parsed_data,
         "android_config": parsed_android,
     }
+
+
+def summarize_fcm_notification_metadata(
+    notification: dict[str, Any],
+    extracted: dict[str, Any] | None,
+) -> str:
+    """Return a strictly metadata-only summary of an FCM notification (never prose or tokens)."""
+    top_keys = sorted(str(k) for k in notification.keys())
+    msg_data = notification.get("data")
+    msg_keys = sorted(str(k) for k in msg_data.keys()) if isinstance(msg_data, dict) else []
+    if extracted is None:
+        return f"extracted=None top_keys={top_keys} msg_data_keys={msg_keys}"
+
+    data_obj = extracted.get("data")
+    data_keys = sorted(str(k) for k in data_obj.keys()) if isinstance(data_obj, dict) else []
+    ev_obj = data_obj.get("event") if isinstance(data_obj, dict) else None
+    ev_keys = sorted(str(k) for k in ev_obj.keys()) if isinstance(ev_obj, dict) else []
+    android_obj = extracted.get("android_config")
+    android_keys = (
+        sorted(str(k) for k in android_obj.keys()) if isinstance(android_obj, dict) else []
+    )
+    provider = (
+        ev_obj.get("description_provider")
+        if isinstance(ev_obj, dict)
+        else (data_obj.get("description_provider") if isinstance(data_obj, dict) else None)
+    )
+    has_body = bool(
+        isinstance(android_obj, dict)
+        and isinstance(android_obj.get("body"), str)
+        and android_obj["body"].strip()
+    )
+    return (
+        f"top_keys={top_keys} msg_data_keys={msg_keys} data_keys={data_keys} "
+        f"event_keys={ev_keys} android_keys={android_keys} "
+        f"description_provider={provider!r} has_body={has_body}"
+    )
+
+
+def _pad_b64url(value: str) -> str:
+    cleaned = value.strip().strip('"')
+    return cleaned + "=" * (-len(cleaned) % 4)
+
+
+def _extract_webpush_param(raw: str, key: str) -> str:
+    """Extract a base64url WebPush param (`dh`/`salt`) even after naive slicing."""
+    parts = [part.strip() for part in re.split(r"[;,]", raw) if part.strip()]
+    prefix = f"{key}="
+    for part in parts:
+        if part.startswith(prefix):
+            return _pad_b64url(part[len(prefix) :])
+    first = parts[0] if parts else raw.strip()
+    return _pad_b64url(first)
+
+
+def install_fcm_b64_padding_patch() -> None:
+    """Fix `firebase-messaging` 0.4.5 WebPush header slicing and base64url padding."""
+    try:
+        from firebase_messaging.fcmpushclient import (  # type: ignore[import-not-found]
+            FcmPushClient,
+        )
+    except ImportError:
+        return
+
+    current = FcmPushClient._decrypt_raw_data
+    if getattr(current, "_ring_summarizer_patched", False):
+        return
+
+    def _padded_decrypt_raw_data(
+        credentials: dict[str, dict[str, str]],
+        crypto_key_str: str,
+        salt_str: str,
+        raw_data: bytes,
+    ) -> bytes:
+        dh_val = _extract_webpush_param(crypto_key_str, "dh")
+        salt_val = _extract_webpush_param(salt_str, "salt")
+        try:
+            return bytes(current(credentials, dh_val, salt_val, raw_data))
+        except Exception as exc:
+            logger.warning(
+                "FCM decrypt failed (%s: %s) dh_len=%d salt_len=%d raw_key_has_sep=%s",
+                type(exc).__name__,
+                str(exc),
+                len(dh_val),
+                len(salt_val),
+                any(ch in crypto_key_str for ch in ";,="),
+            )
+            raise
+
+    _padded_decrypt_raw_data._ring_summarizer_patched = True  # type: ignore[attr-defined]
+    FcmPushClient._decrypt_raw_data = staticmethod(_padded_decrypt_raw_data)
+
+
+def load_fcm_credentials(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        logger.warning("Could not load persisted FCM credentials; registering fresh credentials.")
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def save_fcm_credentials(path: Path, creds: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(creds, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".fcm_creds_", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +287,7 @@ class LivePythonRingAdapter:
         *,
         token_store: EncryptedTokenStore,
         user_agent: str = "ring-summarizer/0.1.0",
+        fcm_credentials_path: Path | None = None,
     ) -> None:
         try:
             from ring_doorbell import Auth, Ring  # type: ignore[import-not-found]
@@ -164,6 +306,9 @@ class LivePythonRingAdapter:
 
         raw_refresh_token, hardware_id = decode_ring_refresh_token_envelope(refresh_token)
         self._token_store = token_store
+        self._fcm_credentials_path = fcm_credentials_path or (
+            token_store.path.parent / "fcm_credentials.json"
+        )
         self._hardware_id = hardware_id
         self._auth = Auth(
             user_agent,
@@ -179,6 +324,17 @@ class LivePythonRingAdapter:
     def token_rotation_count(self) -> int:
         meta = self._token_store.load_metadata()
         return meta.rotation_count if meta else 0
+
+    @property
+    def is_push_listener_running(self) -> bool:
+        if self._listener is None:
+            return False
+        if not bool(getattr(self._listener, "started", False)):
+            return False
+        receiver = getattr(self._listener, "_receiver", None)
+        if receiver is not None and not bool(getattr(receiver, "do_listen", True)):
+            return False
+        return True
 
     def _handle_token_update(self, token_dict: dict[str, Any]) -> None:
         new_rt = token_dict.get("refresh_token")
@@ -277,6 +433,7 @@ class LivePythonRingAdapter:
     ) -> bool:
         from ring_doorbell.listen import RingEventListener  # type: ignore[import-not-found]
 
+        install_fcm_b64_padding_patch()
         await self.ensure_authenticated()
         await self._ring.async_update_data()
 
@@ -289,25 +446,65 @@ class LivePythonRingAdapter:
                 persistent_id: str,
                 obj: Any | None = None,
             ) -> None:
-                raw_payload = extract_fcm_notification_payload(notification)
-                if raw_payload is not None:
-                    event_id = str(
-                        raw_payload.get("data", {})
-                        .get("event", {})
-                        .get("ding", {})
-                        .get("id", "")
+                try:
+                    raw_payload = extract_fcm_notification_payload(notification)
+                    logger.info(
+                        "FCM push notification received: %s",
+                        summarize_fcm_notification_metadata(notification, raw_payload),
                     )
-                    if event_id and event_id in seen_push_ids:
-                        raw_payload["data"].setdefault("event", {})["is_update"] = True
-                    elif event_id:
-                        seen_push_ids.add(event_id)
-                        if len(seen_push_ids) > 2000:
-                            seen_push_ids.clear()
-                    on_push_payload(raw_payload)
-                    return
-                super()._on_notification(notification, persistent_id, obj)
+                    if raw_payload is not None:
+                        event_id = str(
+                            raw_payload.get("data", {})
+                            .get("event", {})
+                            .get("ding", {})
+                            .get("id", "")
+                        )
+                        if event_id and event_id in seen_push_ids:
+                            raw_payload["data"].setdefault("event", {})["is_update"] = True
+                        elif event_id:
+                            seen_push_ids.add(event_id)
+                            if len(seen_push_ids) > 2000:
+                                seen_push_ids.clear()
+                        result = on_push_payload(raw_payload)
+                        if result is None:
+                            logger.warning(
+                                "FCM push payload ignored by parser (%s).",
+                                summarize_fcm_notification_metadata(notification, raw_payload),
+                            )
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Error in raw FCM notification handler (%s: %s).",
+                        type(exc).__name__,
+                        str(exc),
+                    )
+                try:
+                    super()._on_notification(notification, persistent_id, obj)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Error in RingEventListener._on_notification (%s: %s).",
+                        type(exc).__name__,
+                        str(exc),
+                    )
 
-        listener = _RawFcmCapturingListener(self._ring)
+        saved_creds = load_fcm_credentials(self._fcm_credentials_path)
+        logger.info(
+            "Starting Ring FCM listener (persisted_fcm_credentials=%s).",
+            saved_creds is not None,
+        )
+
+        def _on_fcm_creds_updated(creds: dict[str, Any]) -> None:
+            try:
+                save_fcm_credentials(self._fcm_credentials_path, creds)
+                logger.info("Persisted updated FCM credentials to %s.", self._fcm_credentials_path)
+            except OSError as exc:
+                logger.warning("Failed to persist FCM credentials (%s).", type(exc).__name__)
+
+        listener = _RawFcmCapturingListener(
+            self._ring,
+            credentials=saved_creds,
+            credentials_updated_callback=_on_fcm_creds_updated,
+        )
 
         def _legacy_callback(ring_event: Any) -> None:
             payload: dict[str, Any] = {

@@ -21,6 +21,11 @@ SENSITIVE_KEYS: frozenset[str] = frozenset(
         "client_secret",
         "google_client_secret",
         "session_secret",
+        "push_notification_token",
+        "fcm_token",
+        "security_token",
+        "private_key",
+        "auth_secret",
     }
 )
 
@@ -28,7 +33,8 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r'("(?:ring_description|own_description|body|refresh_token|access_token|'
-            r'id_token|client_secret|google_client_secret|session_secret)"\s*:\s*)"[^"]*"',
+            r"id_token|client_secret|google_client_secret|session_secret|"
+            r'push_notification_token|fcm_token|security_token|private_key|auth_secret)"\s*:\s*)"[^"]*"',
             re.I,
         ),
         r'\1"[REDACTED]"',
@@ -36,7 +42,8 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"((?:ring_description|own_description|refresh_token|access_token|"
-            r"id_token|client_secret|google_client_secret|session_secret)=)"
+            r"id_token|client_secret|google_client_secret|session_secret|"
+            r"push_notification_token|fcm_token|security_token|private_key|auth_secret)=)"
             r"('[^']*'|\"[^\"]*\"|\S+)",
             re.I,
         ),
@@ -101,3 +108,18 @@ def configure_redacted_logging(level: int = logging.INFO) -> logging.Logger:
             if not any(isinstance(f, RedactingFilter) for f in existing_handler.filters):
                 existing_handler.addFilter(redactor)
     return logger
+
+
+def configure_redacted_library_loggers(level: int = logging.INFO) -> None:
+    """Attach redacted stdout handlers to `ring_doorbell` and `firebase_messaging` loggers."""
+    app_logger = configure_redacted_logging(level=level)
+    handler = app_logger.handlers[0]
+    redactor = RedactingFilter()
+    for lib_name in ("ring_doorbell", "firebase_messaging"):
+        lib_logger = logging.getLogger(lib_name)
+        lib_logger.setLevel(level)
+        if not any(isinstance(f, RedactingFilter) for f in lib_logger.filters):
+            lib_logger.addFilter(redactor)
+        if not lib_logger.handlers:
+            lib_logger.addHandler(handler)
+        lib_logger.propagate = False

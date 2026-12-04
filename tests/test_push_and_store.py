@@ -248,6 +248,46 @@ class PushAndStoreTests(unittest.TestCase):
         extracted_devs = extract_video_devices(_FakeRingDevices())
         self.assertEqual([d.id for d in extracted_devs], [1, 2])
 
+    def test_fcm_metadata_summary_redacts_prose_and_credentials_persist(self) -> None:
+        from ring_summarizer.ring_adapter import (
+            _extract_webpush_param,
+            _pad_b64url,
+            extract_fcm_notification_payload,
+            load_fcm_credentials,
+            save_fcm_credentials,
+            summarize_fcm_notification_metadata,
+        )
+
+        # Unpadded 87-char P-256 dh key and 22-char salt get exact '=' padding,
+        # including when extra `;`/`,` WebPush params follow or precede dh=/salt=.
+        self.assertEqual(len(_pad_b64url("A" * 87)) % 4, 0)
+        self.assertTrue(_pad_b64url("A" * 87).endswith("="))
+        self.assertEqual(len(_pad_b64url("B" * 22)) % 4, 0)
+        self.assertTrue(_pad_b64url("B" * 22).endswith("=="))
+        self.assertEqual(_extract_webpush_param("A" * 87 + ";p256ecdsa=XYZ", "dh"), "A" * 87 + "=")
+        self.assertEqual(_extract_webpush_param("6ecdsa=XYZ;dh=" + "A" * 87, "dh"), "A" * 87 + "=")
+        self.assertEqual(_extract_webpush_param("B" * 22 + ";rs=4096", "salt"), "B" * 22 + "==")
+
+        notif = {
+            "data": {
+                "data": {"event": {"ding": {"id": "e-1"}, "description_provider": "llm"}},
+            },
+            "notification": {"body": "SECRET_PROSE_MUST_NOT_APPEAR"},
+        }
+        extracted = extract_fcm_notification_payload(notif)
+        assert extracted is not None
+        summary = summarize_fcm_notification_metadata(notif, extracted)
+        self.assertIn("description_provider='llm'", summary)
+        self.assertIn("has_body=True", summary)
+        self.assertNotIn("SECRET_PROSE_MUST_NOT_APPEAR", summary)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cred_path = Path(tmp) / "fcm_credentials.json"
+            self.assertIsNone(load_fcm_credentials(cred_path))
+            save_fcm_credentials(cred_path, {"gcm": {"android_id": "123"}})
+            self.assertEqual(load_fcm_credentials(cred_path), {"gcm": {"android_id": "123"}})
+            self.assertEqual(cred_path.stat().st_mode & 0o777, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

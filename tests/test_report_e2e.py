@@ -103,6 +103,46 @@ class EndToEndReportTests(unittest.TestCase):
                 self.assertEqual(md_resp.status_code, 200)
                 self.assertIn("# Daily activity — 2026-12-02", md_resp.text)
 
+    def test_dashboard_hides_vision_disabled_and_no_ring_llm_push_entries(self) -> None:
+        from datetime import UTC, datetime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Settings(
+                data_dir=Path(tmp),
+                timezone_name="America/Los_Angeles",
+                demo_mode=False,
+                vision_provider="disabled",
+            )
+            store = EventStore(settings.db_path)
+            store.upsert_from_history(
+                event_id="ev-hidden-1",
+                device_id="cam-quiet",
+                device_name="Quiet Side Yard",
+                created_at=datetime(2026, 12, 3, 18, 0, tzinfo=UTC),
+                kind="motion",
+                detection_type="other",
+            )
+            store.set_null_reason("ev-hidden-1", "vision_disabled_and_no_ring_llm_push")
+
+            store.upsert_from_history(
+                event_id="ev-visible-1",
+                device_id="cam-front",
+                device_name="Front Door",
+                created_at=datetime(2026, 12, 3, 18, 5, tzinfo=UTC),
+                kind="motion",
+                detection_type="person",
+            )
+            store.set_null_reason("ev-visible-1", "no_media_available")
+
+            app = create_app(settings)
+            with TestClient(app) as client:
+                resp = client.get("/reports/2026-12-03")
+                self.assertEqual(resp.status_code, 200)
+                self.assertNotIn("vision_disabled_and_no_ring_llm_push", resp.text)
+                self.assertNotIn("Quiet Side Yard", resp.text)
+                self.assertIn("Front Door", resp.text)
+                self.assertIn("no_media_available", resp.text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,12 +38,56 @@ from ring_summarizer.cli import build_ring_adapter, build_vision_describer
 from ring_summarizer.config import Settings
 from ring_summarizer.demo_seed import seed_synthetic_household_day
 from ring_summarizer.ingest import IngestCoordinator
-from ring_summarizer.logging_guard import configure_redacted_logging
+from ring_summarizer.logging_guard import (
+    configure_redacted_library_loggers,
+    configure_redacted_logging,
+)
 from ring_summarizer.report import DailyActivityReport, build_daily_report, write_daily_report_file
 from ring_summarizer.retention import run_retention_cleanup
 from ring_summarizer.ring_adapter import LivePythonRingAdapter, SyntheticDemoRingAdapter
 from ring_summarizer.store import EventStore
 from ring_summarizer.token_store import EncryptedTokenStore
+
+HIDDEN_DASHBOARD_NULL_REASONS: frozenset[str] = frozenset(
+    {"vision_disabled_and_no_ring_llm_push"}
+)
+
+
+def _filter_dashboard_markdown(markdown: str) -> str:
+    """Remove suppressed `no description available (...)` lines and empty camera sections."""
+    suppressed_tokens = tuple(
+        f"no description available ({reason})" for reason in HIDDEN_DASHBOARD_NULL_REASONS
+    )
+    lines = markdown.splitlines()
+    filtered: list[str] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if (
+            line.startswith("## ")
+            and not line.startswith("## Overnight & notable")
+            and not line.startswith("## Totals across cameras")
+        ):
+            section_bullets: list[str] = []
+            j = idx + 1
+            while j < len(lines) and not lines[j].startswith("## "):
+                candidate = lines[j]
+                if candidate.startswith("- "):
+                    if not any(tok in candidate for tok in suppressed_tokens):
+                        section_bullets.append(candidate)
+                j += 1
+            if section_bullets:
+                filtered.append(line)
+                filtered.extend(section_bullets)
+                filtered.append("")
+            idx = j
+            continue
+        if any(tok in line for tok in suppressed_tokens):
+            idx += 1
+            continue
+        filtered.append(line)
+        idx += 1
+    return "\n".join(filtered)
 
 
 def _render_dashboard_html(
@@ -53,7 +97,7 @@ def _render_dashboard_html(
     *,
     signed_in_email: str | None = None,
 ) -> str:
-    escaped_md = html.escape(report.markdown)
+    escaped_md = html.escape(_filter_dashboard_markdown(report.markdown))
     date_links = " ".join(
         f'<a class="pill {"active" if d == report.date_str else ""}" '
         f'href="/reports/{html.escape(d)}">{html.escape(d)}</a>'
@@ -77,6 +121,8 @@ def _render_dashboard_html(
     for section in report.cameras:
         rows = []
         for entry in section.entries:
+            if not entry.description and entry.null_reason in HIDDEN_DASHBOARD_NULL_REASONS:
+                continue
             badge_cls = (
                 "src-ring"
                 if entry.source == "ring-native"
@@ -111,11 +157,12 @@ def _render_dashboard_html(
                 f'<span class="det">{html.escape(entry.detection_type)}</span>'
                 f'<span class="desc">{body_txt}{collapse_tag}</span></li>'
             )
-        camera_cards.append(
-            f'<section class="card"><h2>{html.escape(section.camera_name)} '
-            f'<small>({section.raw_event_count} raw events)</small></h2>'
-            f'<ul class="timeline">{"".join(rows)}</ul></section>'
-        )
+        if rows:
+            camera_cards.append(
+                f'<section class="card"><h2>{html.escape(section.camera_name)} '
+                f'<small>({section.raw_event_count} raw events)</small></h2>'
+                f'<ul class="timeline">{"".join(rows)}</ul></section>'
+            )
 
     heur_items = (
         "".join(f"<li>{html.escape(h.summary)}</li>" for h in report.heuristic_findings)
@@ -318,18 +365,22 @@ def create_app(
     async def _background_maintenance_loop() -> None:
         app_logger = configure_redacted_logging()
         if isinstance(adapter, LivePythonRingAdapter):
-            try:
-                started = await adapter.start_push_listener(coordinator.handle_push_payload)
-                app_logger.info("Live Ring FCM push listener initialized (started=%s).", started)
-            except Exception as exc:  # noqa: BLE001
-                app_logger.warning(
-                    "Failed to start Ring FCM push listener (%s: %s); continuing with polling.",
-                    type(exc).__name__,
-                    str(exc),
-                )
+            configure_redacted_library_loggers()
 
         last_generated_for: str | None = None
         while True:
+            if isinstance(adapter, LivePythonRingAdapter) and not adapter.is_push_listener_running:
+                try:
+                    started = await adapter.start_push_listener(coordinator.handle_push_payload)
+                    app_logger.info(
+                        "Live Ring FCM push listener initialized (started=%s).", started
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    app_logger.warning(
+                        "Failed to start Ring FCM push listener (%s: %s); will retry next cycle.",
+                        type(exc).__name__,
+                        str(exc),
+                    )
             try:
                 polled = await coordinator.async_poll_history_once()
                 if polled:
