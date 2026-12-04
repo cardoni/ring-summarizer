@@ -49,7 +49,10 @@ from ring_summarizer.store import EventStore
 from ring_summarizer.token_store import EncryptedTokenStore
 
 HIDDEN_DASHBOARD_NULL_REASONS: frozenset[str] = frozenset(
-    {"vision_disabled_and_no_ring_llm_push"}
+    {
+        "vision_disabled_and_no_ring_llm_push",
+        "history_poll_no_push",
+    }
 )
 
 
